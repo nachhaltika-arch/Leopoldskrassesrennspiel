@@ -18,7 +18,37 @@ const ctx = canvas.getContext('2d');
 const TILE_W = 64;
 const TILE_H = 32;
 const GRID = 10;
-const DEPTH = 20;
+const H_STEP = 32;  // pixels per height level
+const DEPTH = 20;   // base side-face depth
+
+// Tile types
+const F = 0; // floor
+const RN = 1; // ramp north (north edge high)
+const RS = 2; // ramp south
+const RE = 3; // ramp east
+const RW = 4; // ramp west
+
+// Colors: [top, left, right] per height level
+const COLORS = [
+  ['#8ab0c8', '#5a8aaa', '#3d6a8a'], // h0 blue-gray
+  ['#7ab87a', '#5a9a5a', '#3d7a3d'], // h1 olive green
+  ['#d4a96a', '#b8894a', '#9a6a2a'], // h2 sand
+];
+
+// Map: each cell = [height, type]
+// Layout: left half h0, ramps in middle, right half h1, small h2 island
+const MAP = [
+  [[0,F],[0,F],[0,F],[0,F],[0,F],[0,F],[1,F],[1,F],[1,F],[1,F]],
+  [[0,F],[0,F],[0,F],[0,F],[0,F],[0,F],[1,F],[1,F],[1,F],[1,F]],
+  [[0,F],[0,F],[0,F],[0,F],[0,RE],[0,RE],[1,F],[1,F],[1,F],[1,F]],
+  [[0,F],[0,F],[0,F],[0,F],[0,RE],[0,RE],[1,F],[1,F],[2,F],[2,F]],
+  [[0,F],[0,F],[0,F],[0,F],[0,RE],[0,RE],[1,F],[1,RW],[2,F],[2,F]],
+  [[0,F],[0,F],[0,F],[0,F],[0,F],[0,RS],[1,F],[1,RW],[2,F],[2,F]],
+  [[0,F],[0,F],[0,F],[0,F],[0,F],[1,F],[1,F],[1,F],[1,F],[1,F]],
+  [[0,F],[0,F],[0,F],[0,F],[0,RN],[1,F],[1,F],[1,F],[1,F],[1,F]],
+  [[0,F],[0,F],[0,F],[0,F],[0,F],[0,F],[1,F],[1,F],[1,F],[1,F]],
+  [[0,F],[0,F],[0,F],[0,F],[0,F],[0,F],[0,F],[1,F],[1,F],[1,F]],
+];
 
 function resize() {
   canvas.width = window.innerWidth;
@@ -27,20 +57,23 @@ function resize() {
 resize();
 window.addEventListener('resize', resize);
 
-function toIso(col, row) {
+// Iso projection with height offset
+function toIso(col, row, h) {
   return {
     x: (col - row) * (TILE_W / 2),
-    y: (col + row) * (TILE_H / 2)
+    y: (col + row) * (TILE_H / 2) - h * H_STEP
   };
 }
 
-function drawTile(col, row) {
-  const { x: cx, y: cy } = toIso(col, row);
+function drawFloorTile(col, row, h) {
+  const { x: cx, y: cy } = toIso(col, row, h);
   const hw = TILE_W / 2;
   const hh = TILE_H / 2;
+  const c = COLORS[h] || COLORS[0];
+  const totalDepth = DEPTH + h * H_STEP;
 
   // Top face
-  ctx.fillStyle = '#8ab0c8';
+  ctx.fillStyle = c[0];
   ctx.beginPath();
   ctx.moveTo(cx, cy - hh);
   ctx.lineTo(cx + hw, cy);
@@ -53,36 +86,112 @@ function drawTile(col, row) {
   ctx.stroke();
 
   // Left face
-  ctx.fillStyle = '#5a8aaa';
+  ctx.fillStyle = c[1];
   ctx.beginPath();
   ctx.moveTo(cx - hw, cy);
   ctx.lineTo(cx, cy + hh);
-  ctx.lineTo(cx, cy + hh + DEPTH);
-  ctx.lineTo(cx - hw, cy + DEPTH);
+  ctx.lineTo(cx, cy + hh + totalDepth);
+  ctx.lineTo(cx - hw, cy + totalDepth);
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
 
   // Right face
-  ctx.fillStyle = '#3d6a8a';
+  ctx.fillStyle = c[2];
   ctx.beginPath();
   ctx.moveTo(cx + hw, cy);
   ctx.lineTo(cx, cy + hh);
-  ctx.lineTo(cx, cy + hh + DEPTH);
-  ctx.lineTo(cx + hw, cy + DEPTH);
+  ctx.lineTo(cx, cy + hh + totalDepth);
+  ctx.lineTo(cx + hw, cy + totalDepth);
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
 }
 
+function drawRamp(col, row, baseH, dir) {
+  const loH = baseH;
+  const hiH = baseH + 1;
+
+  // Corner heights: TL(col,row) TR(col+1,row) BL(col,row+1) BR(col+1,row+1)
+  let hTL, hTR, hBL, hBR;
+  switch (dir) {
+    case RN: hTL = hiH; hTR = hiH; hBL = loH; hBR = loH; break; // north edge high
+    case RS: hTL = loH; hTR = loH; hBL = hiH; hBR = hiH; break; // south edge high
+    case RE: hTL = loH; hTR = hiH; hBL = loH; hBR = hiH; break; // east edge high
+    case RW: hTL = hiH; hTR = loH; hBL = hiH; hBR = loH; break; // west edge high
+  }
+
+  const pTL = toIso(col,     row,     hTL);
+  const pTR = toIso(col + 1, row,     hTR);
+  const pBL = toIso(col,     row + 1, hBL);
+  const pBR = toIso(col + 1, row + 1, hBR);
+
+  // Blend color between the two height levels
+  const cLo = COLORS[loH] || COLORS[0];
+  const cHi = COLORS[hiH] || COLORS[0];
+
+  // Top face (slanted parallelogram)
+  ctx.fillStyle = cLo[0];
+  ctx.beginPath();
+  ctx.moveTo(pTL.x, pTL.y);
+  ctx.lineTo(pTR.x, pTR.y);
+  ctx.lineTo(pBR.x, pBR.y);
+  ctx.lineTo(pBL.x, pBL.y);
+  ctx.closePath();
+  ctx.fill();
+  // Gradient stripe to show slope
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.15)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Left face: from TL-BL edge down to ground
+  const gTL = toIso(col,     row,     0);
+  const gBL = toIso(col,     row + 1, 0);
+  const leftDepth = DEPTH;
+  if (hTL > 0 || hBL > 0) {
+    ctx.fillStyle = cLo[1];
+    ctx.beginPath();
+    ctx.moveTo(pTL.x, pTL.y);
+    ctx.lineTo(pBL.x, pBL.y);
+    ctx.lineTo(gBL.x, gBL.y + leftDepth);
+    ctx.lineTo(gTL.x, gTL.y + leftDepth);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Right face: from TR-BR edge down to ground
+  const gTR = toIso(col + 1, row,     0);
+  const gBR = toIso(col + 1, row + 1, 0);
+  if (hTR > 0 || hBR > 0) {
+    ctx.fillStyle = cLo[2];
+    ctx.beginPath();
+    ctx.moveTo(pTR.x, pTR.y);
+    ctx.lineTo(pBR.x, pBR.y);
+    ctx.lineTo(gBR.x, gBR.y + leftDepth);
+    ctx.lineTo(gTR.x, gTR.y + leftDepth);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+}
+
 function render() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.save();
-  ctx.translate(canvas.width / 2, 80);
+  ctx.translate(canvas.width / 2, 160);
 
+  // Draw back-to-front: iterate row then col
   for (let r = 0; r < GRID; r++) {
     for (let c = 0; c < GRID; c++) {
-      drawTile(c, r);
+      const [h, t] = MAP[r][c];
+      if (t === F) {
+        drawFloorTile(c, r, h);
+      } else {
+        drawRamp(c, r, h, t);
+      }
     }
   }
 
