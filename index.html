@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Leopold's Krasses Rennspiel</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #1a1a2e; overflow: hidden; }
+canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ═══════════════════════════════════════
+//  CONSTANTS
+// ═══════════════════════════════════════
+const TILE_W = 64;
+const TILE_H = 32;
+const TILE_DEPTH = 24; // visual height per level
+const GRID = 20;
+const PLAYER_W = 24;
+const PLAYER_H = 24;
+const PLAYER_D = 32;
+const MOVE_SPEED = 2.5; // pixels per frame in world coords
+const CAMERA_LERP = 0.08;
+const JUMP_DURATION = 400; // ms
+const JUMP_HEIGHT = 0.5; // height levels
+
+// Tile types
+const FLOOR = 0;
+const WALL = 1;
+const RAMP_N = 2; // ramp going north (walking north goes up)
+const RAMP_S = 3;
+const RAMP_E = 4;
+const RAMP_W = 5;
+
+// Colors per height level: [top, left, right]
+const LEVEL_COLORS = [
+  ['#5b8fa8', '#3d6b80', '#2d5060'], // level 0: steel blue
+  ['#8fa85b', '#6b8040', '#506030'], // level 1: olive green
+  ['#c8b878', '#a89858', '#887840'], // level 2: sand
+];
+const WALL_COLORS = ['#4a4a5a', '#3a3a48', '#2a2a38'];
+const RAMP_COLORS = [
+  ['#6b9ab0', '#4d7890', '#3d6070'], // ramp from 0→1
+  ['#9ab06b', '#789048', '#607038'], // ramp from 1→2
+];
+
+// ═══════════════════════════════════════
+//  MAP DATA
+// ═══════════════════════════════════════
+// Each cell: { h: height, t: tile type }
+// Build a map with ground, ramps, platforms
+const map = [];
+function initMap() {
+  for (let r = 0; r < GRID; r++) {
+    map[r] = [];
+    for (let c = 0; c < GRID; c++) {
+      map[r][c] = { h: 0, t: FLOOR };
+    }
+  }
+
+  // Elevated platform level 1 (rows 5-11, cols 5-14)
+  for (let r = 5; r <= 11; r++) {
+    for (let c = 5; c <= 14; c++) {
+      map[r][c] = { h: 1, t: FLOOR };
+    }
+  }
+
+  // Walls around level 1 edges (partial)
+  for (let c = 5; c <= 14; c++) {
+    map[5][c] = { h: 1, t: FLOOR }; // north edge
+    map[11][c] = { h: 1, t: FLOOR }; // south edge
+  }
+
+  // Top platform level 2 (rows 7-9, cols 8-12)
+  for (let r = 7; r <= 9; r++) {
+    for (let c = 8; c <= 12; c++) {
+      map[r][c] = { h: 2, t: FLOOR };
+    }
+  }
+
+  // Ramps from level 0 → level 1
+  // South side ramp (row 12, cols 7-9): walking south goes down, walking north goes up
+  for (let c = 7; c <= 9; c++) {
+    map[12][c] = { h: 0, t: RAMP_N }; // ramp: north=high(1), south=low(0)
+  }
+  // North side ramp (row 4, cols 7-9)
+  for (let c = 7; c <= 9; c++) {
+    map[4][c] = { h: 0, t: RAMP_S }; // ramp: south=high(1), north=low(0)
+  }
+  // East side ramp (col 15, rows 7-9)
+  for (let r = 7; r <= 9; r++) {
+    map[r][15] = { h: 0, t: RAMP_W }; // ramp: west=high(1), east=low(0)
+  }
+  // West side ramp (col 4, rows 7-9)
+  for (let r = 7; r <= 9; r++) {
+    map[r][4] = { h: 0, t: RAMP_E }; // ramp: east=high(1), west=low(0)
+  }
+
+  // Ramps from level 1 → level 2
+  // South ramp into top platform (row 10, cols 9-11)
+  for (let c = 9; c <= 11; c++) {
+    map[10][c] = { h: 1, t: RAMP_N };
+  }
+  // North ramp (row 6, cols 9-11)
+  for (let c = 9; c <= 11; c++) {
+    map[6][c] = { h: 1, t: RAMP_S };
+  }
+
+  // Some walls for cover (level 0)
+  const walls = [
+    [2, 2], [2, 3], [3, 2],
+    [2, 16], [2, 17], [3, 17],
+    [16, 2], [17, 2], [17, 3],
+    [16, 17], [17, 17], [17, 16],
+    [14, 1], [14, 2],
+    [1, 14], [2, 14],
+  ];
+  for (const [r, c] of walls) {
+    map[r][c] = { h: 1, t: WALL };
+  }
+
+  // Some walls on level 1
+  map[8][6] = { h: 2, t: WALL };
+  map[8][13] = { h: 2, t: WALL };
+}
+initMap();
+
+// ═══════════════════════════════════════
+//  CANVAS SETUP
+// ═══════════════════════════════════════
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ═══════════════════════════════════════
+//  COORDINATE TRANSFORMS
+// ═══════════════════════════════════════
+// World coords: (wx, wy) where wx = col * scale, wy = row * scale
+// We use fractional tile positions for the player
+// Iso projection: world (col, row) → screen
+function worldToIso(col, row, height) {
+  const ix = (col - row) * (TILE_W / 2);
+  const iy = (col + row) * (TILE_H / 2) - height * TILE_DEPTH;
+  return { x: ix, y: iy };
+}
+
+// ═══════════════════════════════════════
+//  INPUT
+// ═══════════════════════════════════════
+const keys = {};
+window.addEventListener('keydown', e => { keys[e.code] = true; });
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+// ═══════════════════════════════════════
+//  PLAYER STATE
+// ═══════════════════════════════════════
+const player = {
+  col: 1.5,    // fractional tile position
+  row: 1.5,
+  z: 0,        // current height (fractional, for ramp interpolation)
+  targetZ: 0,
+  vz: 0,
+  jumping: false,
+  jumpStart: 0,
+  jumpFromZ: 0,
+};
+
+// ═══════════════════════════════════════
+//  CAMERA
+// ═══════════════════════════════════════
+const camera = { x: 0, y: 0 };
+
+// ═══════════════════════════════════════
+//  HEIGHT / RAMP LOGIC
+// ═══════════════════════════════════════
+function getTileAt(col, row) {
+  const r = Math.floor(row);
+  const c = Math.floor(col);
+  if (r < 0 || r >= GRID || c < 0 || c >= GRID) return null;
+  return map[r][c];
+}
+
+function getHeightAt(col, row) {
+  const tile = getTileAt(col, row);
+  if (!tile) return 0;
+
+  const fc = col - Math.floor(col); // fractional within tile [0,1)
+  const fr = row - Math.floor(row);
+
+  if (tile.t === FLOOR || tile.t === WALL) return tile.h;
+
+  // Ramp interpolation
+  const baseH = tile.h;
+  switch (tile.t) {
+    case RAMP_N: // north side is high (low row), south is low (high row)
+      return baseH + (1 - fr);
+    case RAMP_S: // south side is high, north is low
+      return baseH + fr;
+    case RAMP_E: // east side (high col) is high
+      return baseH + fc;
+    case RAMP_W: // west side (low col) is high
+      return baseH + (1 - fc);
+  }
+  return baseH;
+}
+
+function canWalkTo(col, row, currentZ) {
+  if (col < 0.1 || col > GRID - 0.1 || row < 0.1 || row > GRID - 0.1) return false;
+  const tile = getTileAt(col, row);
+  if (!tile) return false;
+  if (tile.t === WALL) return false;
+  const targetH = getHeightAt(col, row);
+  // Allow movement if height difference is reasonable (ramps allow up to 1 level)
+  return Math.abs(targetH - currentZ) <= 1.1;
+}
+
+// ═══════════════════════════════════════
+//  DRAW LIST & SORTING
+// ═══════════════════════════════════════
+let drawList = [];
+
+function sortKey(col, row, h) {
+  return col + row + h * 2;
+}
+
+// ═══════════════════════════════════════
+//  TILE DRAWING
+// ═══════════════════════════════════════
+function drawTile(col, row, tile) {
+  const h = tile.h;
+  const iso = worldToIso(col, row, h);
+
+  if (tile.t === WALL) {
+    drawWallBlock(iso.x, iso.y, h);
+    return;
+  }
+
+  if (tile.t >= RAMP_N && tile.t <= RAMP_W) {
+    drawRamp(col, row, tile);
+    return;
+  }
+
+  // Floor tile - 3 faces
+  const colors = LEVEL_COLORS[h] || LEVEL_COLORS[0];
+  const cx = iso.x;
+  const cy = iso.y;
+  const hw = TILE_W / 2;
+  const hh = TILE_H / 2;
+
+  // Top face
+  ctx.fillStyle = colors[0];
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - hh);
+  ctx.lineTo(cx + hw, cy);
+  ctx.lineTo(cx, cy + hh);
+  ctx.lineTo(cx - hw, cy);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.15)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Left face (visible depth)
+  if (h > 0) {
+    const depth = h * TILE_DEPTH;
+    ctx.fillStyle = colors[1];
+    ctx.beginPath();
+    ctx.moveTo(cx - hw, cy);
+    ctx.lineTo(cx, cy + hh);
+    ctx.lineTo(cx, cy + hh + depth);
+    ctx.lineTo(cx - hw, cy + depth);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Right face
+    ctx.fillStyle = colors[2];
+    ctx.beginPath();
+    ctx.moveTo(cx + hw, cy);
+    ctx.lineTo(cx, cy + hh);
+    ctx.lineTo(cx, cy + hh + depth);
+    ctx.lineTo(cx + hw, cy + depth);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+}
+
+function drawWallBlock(cx, cy, h) {
+  const hw = TILE_W / 2;
+  const hh = TILE_H / 2;
+  const depth = h * TILE_DEPTH + TILE_DEPTH;
+
+  // Top face
+  ctx.fillStyle = WALL_COLORS[0];
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - hh);
+  ctx.lineTo(cx + hw, cy);
+  ctx.lineTo(cx, cy + hh);
+  ctx.lineTo(cx - hw, cy);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Left face
+  ctx.fillStyle = WALL_COLORS[1];
+  ctx.beginPath();
+  ctx.moveTo(cx - hw, cy);
+  ctx.lineTo(cx, cy + hh);
+  ctx.lineTo(cx, cy + hh + depth);
+  ctx.lineTo(cx - hw, cy + depth);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Right face
+  ctx.fillStyle = WALL_COLORS[2];
+  ctx.beginPath();
+  ctx.moveTo(cx + hw, cy);
+  ctx.lineTo(cx, cy + hh);
+  ctx.lineTo(cx, cy + hh + depth);
+  ctx.lineTo(cx + hw, cy + depth);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+}
+
+function drawRamp(col, row, tile) {
+  const baseH = tile.h;
+  const rampColorSet = RAMP_COLORS[baseH] || RAMP_COLORS[0];
+  const hw = TILE_W / 2;
+  const hh = TILE_H / 2;
+  const highH = baseH + 1;
+
+  // Four corners of the tile in iso space
+  // TL = (col, row), TR = (col+1, row), BL = (col, row+1), BR = (col+1, row+1)
+  // In iso: TL is top, TR is right, BL is left, BR is bottom
+  let hTL, hTR, hBL, hBR;
+
+  switch (tile.t) {
+    case RAMP_N: // north (low row) is high
+      hTL = highH; hTR = highH; hBL = baseH; hBR = baseH;
+      break;
+    case RAMP_S: // south (high row) is high
+      hTL = baseH; hTR = baseH; hBL = highH; hBR = highH;
+      break;
+    case RAMP_E: // east (high col) is high
+      hTL = baseH; hTR = highH; hBL = baseH; hBR = highH;
+      break;
+    case RAMP_W: // west (low col) is high
+      hTL = highH; hTR = baseH; hBL = highH; hBR = baseH;
+      break;
+  }
+
+  // Corner positions in iso screen coords
+  const pTL = worldToIso(col, row, hTL);       // top of diamond
+  const pTR = worldToIso(col + 1, row, hTR);   // right of diamond
+  const pBL = worldToIso(col, row + 1, hBL);   // left of diamond
+  const pBR = worldToIso(col + 1, row + 1, hBR); // bottom of diamond
+
+  // Top face (the ramp surface)
+  ctx.fillStyle = rampColorSet[0];
+  ctx.beginPath();
+  ctx.moveTo(pTL.x, pTL.y);
+  ctx.lineTo(pTR.x, pTR.y);
+  ctx.lineTo(pBR.x, pBR.y);
+  ctx.lineTo(pBL.x, pBL.y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.15)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Left face (col side, from BL down)
+  const baseBL = worldToIso(col, row + 1, 0);
+  const baseTL = worldToIso(col, row, 0);
+  if (hTL > 0 || hBL > 0) {
+    ctx.fillStyle = rampColorSet[1];
+    ctx.beginPath();
+    ctx.moveTo(pTL.x, pTL.y);
+    ctx.lineTo(pBL.x, pBL.y);
+    ctx.lineTo(baseBL.x, baseBL.y);
+    ctx.lineTo(baseTL.x, baseTL.y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Right face (row side, from BR down)
+  const baseBR = worldToIso(col + 1, row + 1, 0);
+  const baseTR = worldToIso(col + 1, row, 0);
+  if (hTR > 0 || hBR > 0) {
+    ctx.fillStyle = rampColorSet[2];
+    ctx.beginPath();
+    ctx.moveTo(pTR.x, pTR.y);
+    ctx.lineTo(pBR.x, pBR.y);
+    ctx.lineTo(baseBR.x, baseBR.y);
+    ctx.lineTo(baseTR.x, baseTR.y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+}
+
+// ═══════════════════════════════════════
+//  PLAYER DRAWING
+// ═══════════════════════════════════════
+function drawPlayer() {
+  const iso = worldToIso(player.col, player.row, player.z);
+  const cx = iso.x;
+  const cy = iso.y;
+
+  // Player is a small isometric box
+  const pw = 12; // half-width in iso
+  const ph = 6;  // half-height in iso
+  const pd = PLAYER_D; // pixel height of box
+
+  // Shadow on ground
+  const groundIso = worldToIso(player.col, player.row, getHeightAt(player.col, player.row));
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath();
+  ctx.ellipse(groundIso.x, groundIso.y + 4, 14, 7, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Top face
+  ctx.fillStyle = '#2dd4bf';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - ph);
+  ctx.lineTo(cx + pw, cy);
+  ctx.lineTo(cx, cy + ph);
+  ctx.lineTo(cx - pw, cy);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Left face
+  ctx.fillStyle = '#14b8a6';
+  ctx.beginPath();
+  ctx.moveTo(cx - pw, cy);
+  ctx.lineTo(cx, cy + ph);
+  ctx.lineTo(cx, cy + ph + pd);
+  ctx.lineTo(cx - pw, cy + pd);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Right face
+  ctx.fillStyle = '#0d9488';
+  ctx.beginPath();
+  ctx.moveTo(cx + pw, cy);
+  ctx.lineTo(cx, cy + ph);
+  ctx.lineTo(cx, cy + ph + pd);
+  ctx.lineTo(cx + pw, cy + pd);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Eyes (two small white dots on top face)
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(cx - 3, cy - 1, 2, 0, Math.PI * 2);
+  ctx.arc(cx + 3, cy - 1, 2, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// ═══════════════════════════════════════
+//  UPDATE
+// ═══════════════════════════════════════
+let lastTime = 0;
+
+function update(dt) {
+  // Movement in isometric directions
+  // W = up-left (col--, row--), S = down-right (col++, row++)
+  // A = down-left (col--, row++), D = up-right (col++, row--)
+  let dc = 0, dr = 0;
+  if (keys['KeyW']) { dc -= 1; dr -= 1; }
+  if (keys['KeyS']) { dc += 1; dr += 1; }
+  if (keys['KeyA']) { dc -= 1; dr += 1; }
+  if (keys['KeyD']) { dc += 1; dr -= 1; }
+
+  if (dc !== 0 || dr !== 0) {
+    // Normalize diagonal movement
+    const len = Math.sqrt(dc * dc + dr * dr);
+    dc = (dc / len) * MOVE_SPEED * dt / 16.67;
+    dr = (dr / len) * MOVE_SPEED * dt / 16.67;
+
+    const newCol = player.col + dc * 0.05;
+    const newRow = player.row + dr * 0.05;
+
+    // Try full movement
+    if (canWalkTo(newCol, newRow, player.z)) {
+      player.col = newCol;
+      player.row = newRow;
+    } else if (canWalkTo(newCol, player.row, player.z)) {
+      // Slide along col axis
+      player.col = newCol;
+    } else if (canWalkTo(player.col, newRow, player.z)) {
+      // Slide along row axis
+      player.row = newRow;
+    }
+  }
+
+  // Clamp to grid
+  player.col = Math.max(0.3, Math.min(GRID - 0.3, player.col));
+  player.row = Math.max(0.3, Math.min(GRID - 0.3, player.row));
+
+  // Jump
+  if (keys['Space'] && !player.jumping) {
+    player.jumping = true;
+    player.jumpStart = performance.now();
+    player.jumpFromZ = player.z;
+  }
+
+  // Height update
+  const groundH = getHeightAt(player.col, player.row);
+
+  if (player.jumping) {
+    const elapsed = performance.now() - player.jumpStart;
+    const t = Math.min(elapsed / JUMP_DURATION, 1);
+    // Parabolic arc: 4 * JUMP_HEIGHT * t * (1 - t)
+    const jumpOffset = 4 * JUMP_HEIGHT * t * (1 - t);
+    // Also interpolate base toward current ground height
+    const baseZ = player.jumpFromZ + (groundH - player.jumpFromZ) * t;
+    player.z = baseZ + jumpOffset;
+
+    if (t >= 1) {
+      player.jumping = false;
+      player.z = groundH;
+    }
+  } else {
+    // Smooth interpolation to ground height (8-frame lerp)
+    const lerpFactor = 1 - Math.pow(0.85, dt / 16.67);
+    player.z += (groundH - player.z) * lerpFactor;
+    // Snap if very close
+    if (Math.abs(player.z - groundH) < 0.01) player.z = groundH;
+  }
+
+  // Camera follow with lerp
+  const playerIso = worldToIso(player.col, player.row, player.z);
+  const targetCX = playerIso.x;
+  const targetCY = playerIso.y;
+  const camLerp = 1 - Math.pow(1 - CAMERA_LERP, dt / 16.67);
+  camera.x += (targetCX - camera.x) * camLerp;
+  camera.y += (targetCY - camera.y) * camLerp;
+}
+
+// ═══════════════════════════════════════
+//  RENDER
+// ═══════════════════════════════════════
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Camera transform
+  ctx.save();
+  ctx.translate(W / 2 - camera.x, H / 2 - camera.y + 100);
+
+  // Build draw list
+  drawList = [];
+
+  // Add tiles
+  for (let r = 0; r < GRID; r++) {
+    for (let c = 0; c < GRID; c++) {
+      const tile = map[r][c];
+      drawList.push({
+        key: sortKey(c, r, tile.t === WALL ? tile.h + 1 : tile.h),
+        type: 'tile',
+        col: c,
+        row: r,
+        tile: tile,
+      });
+    }
+  }
+
+  // Add player
+  drawList.push({
+    key: sortKey(player.col, player.row, player.z),
+    type: 'player',
+  });
+
+  // Sort back-to-front
+  drawList.sort((a, b) => a.key - b.key);
+
+  // Draw
+  for (const item of drawList) {
+    if (item.type === 'tile') {
+      drawTile(item.col, item.row, item.tile);
+    } else if (item.type === 'player') {
+      drawPlayer();
+    }
+  }
+
+  ctx.restore();
+
+  // HUD
+  drawHUD();
+}
+
+function drawHUD() {
+  // Controls info
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(10, 10, 220, 80);
+  ctx.fillStyle = '#e0e0e0';
+  ctx.font = '14px monospace';
+  ctx.fillText('WASD — Move', 20, 30);
+  ctx.fillText('SPACE — Jump', 20, 48);
+  ctx.fillText('Isometric Engine v0.1', 20, 66);
+  ctx.fillText(`Pos: ${player.col.toFixed(1)}, ${player.row.toFixed(1)}, z:${player.z.toFixed(2)}`, 20, 84);
+
+  // Minimap
+  const mmSize = 4;
+  const mmX = W - GRID * mmSize - 15;
+  const mmY = 15;
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(mmX - 5, mmY - 5, GRID * mmSize + 10, GRID * mmSize + 10);
+  for (let r = 0; r < GRID; r++) {
+    for (let c = 0; c < GRID; c++) {
+      const tile = map[r][c];
+      if (tile.t === WALL) ctx.fillStyle = '#555';
+      else if (tile.t >= RAMP_N) ctx.fillStyle = '#997';
+      else ctx.fillStyle = LEVEL_COLORS[tile.h][0];
+      ctx.fillRect(mmX + c * mmSize, mmY + r * mmSize, mmSize - 1, mmSize - 1);
+    }
+  }
+  // Player dot
+  ctx.fillStyle = '#2dd4bf';
+  ctx.fillRect(mmX + player.col * mmSize - 2, mmY + player.row * mmSize - 2, 4, 4);
+}
+
+// ═══════════════════════════════════════
+//  GAME LOOP
+// ═══════════════════════════════════════
+function gameLoop(time) {
+  const dt = Math.min(time - lastTime, 50); // cap delta to avoid spiral
+  lastTime = time;
+
+  update(dt);
+  render();
+
+  requestAnimationFrame(gameLoop);
+}
+
+// Initialize camera to player position
+const initIso = worldToIso(player.col, player.row, player.z);
+camera.x = initIso.x;
+camera.y = initIso.y;
+
+lastTime = performance.now();
+requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>
